@@ -164,6 +164,9 @@ func fetch(c subsonic.Client) ([]*subsonic.Child, error) {
 			break
 		}
 		albums = slices.Concat(albums, new)
+		if len(new) < size {
+			break
+		}
 	}
 
 	return albums, nil

@@ -174,16 +174,25 @@ func fetch(c subsonic.Client) ([]*subsonic.Child, error) {
 
 func download(c subsonic.Client, child *subsonic.Child, target string) error {
 	t, err := os.CreateTemp(os.TempDir(), "naviload*.zip")
+	if err != nil {
+		return err
+	}
 	defer os.Remove(t.Name())
 
 	body, err := c.Download(child.ID)
 	if err != nil {
+		t.Close()
 		return err
 	}
 	defer body.Close()
 
 	_, err = io.Copy(t, body)
 	if err != nil {
+		t.Close()
+		return err
+	}
+
+	if err := t.Close(); err != nil {
 		return err
 	}
 
@@ -193,22 +202,50 @@ func download(c subsonic.Client, child *subsonic.Child, target string) error {
 	}
 	defer zr.Close()
 
-	dstd := filepath.Join(target, child.Artist)
+	artist := strings.NewReplacer(
+		"/", "_",
+		"\\", "_",
+	).Replace(child.Artist)
+
+	dstd := filepath.Join(target, artist)
+
+	if err := os.MkdirAll(dstd, 0777); err != nil {
+		return err
+	}
+
+	root, err := os.OpenRoot(dstd)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	for _, f := range zr.File {
-		dstf := filepath.Join(dstd, f.Name)
+		if strings.Contains(f.Name, "\\") {
+			return fmt.Errorf("invalid ZIP entry path: %s", f.Name)
+		}
+
+		name := filepath.Clean(filepath.FromSlash(f.Name))
+		if !filepath.IsLocal(name) {
+			return fmt.Errorf("invalid ZIP entry path: %s", f.Name)
+		}
+
+		mode := f.Mode()
+		if !mode.IsDir() && !mode.IsRegular() {
+			return fmt.Errorf("unsupported ZIP entry type: %s (%s)", f.Name, mode.Type())
+		}
 
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(dstf, 0777); err != nil {
+			if err := root.MkdirAll(name, 0777); err != nil {
 				return err
 			}
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(dstf), 0777); err != nil {
+		if err := root.MkdirAll(filepath.Dir(name), 0777); err != nil {
 			return err
 		}
 
-		if err := extract(f, dstf); err != nil {
+		if err := extract(root, f, name); err != nil {
 			return err
 		}
 	}
@@ -216,21 +253,25 @@ func download(c subsonic.Client, child *subsonic.Child, target string) error {
 	return nil
 }
 
-func extract(zf *zip.File, dst string) error {
+func extract(root *os.Root, zf *zip.File, name string) error {
 	f, err := zf.Open()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	df, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, zf.Mode())
+	df, err := root.OpenFile(
+		name,
+		os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
+		zf.Mode().Perm(),
+	)
 	if err != nil {
-		return fmt.Errorf("create output file %s: %w", dst, err)
+		return fmt.Errorf("create output file %s: %w", name, err)
 	}
 	defer df.Close()
 
 	if _, err := io.Copy(df, f); err != nil {
-		return fmt.Errorf("copy zip file data for %s: %w", zf.Name, err)
+		return fmt.Errorf("copy ZIP file data for %s: %w", zf.Name, err)
 	}
 
 	return nil
